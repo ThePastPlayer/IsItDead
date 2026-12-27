@@ -51,6 +51,27 @@ def test_healthy_sibling_prevents_dead_device():
     assert r["health_status"] == "alive"
 
 
+def test_connection_reports_are_distinct_from_silence():
+    link = row(entity_id="binary_sensor.online", connectivity=True, state="off")
+    result = assess([link], NOW, NOW-1000, 1)
+    assert (result["health_status"], result["reason"]) == ("suspected", "connection_offline")
+    assert result["active_entities"] == []
+    assert assess([link], NOW, NOW-1000, 1, True)["health_status"] == "dead"
+    assert assess([link], NOW, NOW, 1, True)["health_status"] == "learning"
+    assert assess([dict(link, valid=False)], NOW, NOW-1000, 1, True)["health_status"] == "learning"
+
+
+def test_an_offline_link_with_fresh_measurements_does_not_confirm_failure():
+    link = row(entity_id="binary_sensor.online", connectivity=True, state="off")
+    result = assess([link, row()], NOW, NOW-1000, 1, True)
+    assert result["health_status"] == "suspected"
+    assert result["reason"] == "conflicting_reports"
+    assert result["candidate"] is None
+    assert result["active_entities"] == ["sensor.temperature"]
+    second = dict(link, entity_id="binary_sensor.wifi", state="on")
+    assert assess([link, second], NOW, NOW-1000, 1, True)["health_status"] == "alive"
+
+
 def test_manual_timeout_is_not_multiplied_or_clipped():
     assert deadline({}, .5, 1, 168, 3, 7, NOW) == 1800
 
@@ -104,6 +125,18 @@ def add_device(manager, suffix="one"):
     hass.states.async_set(battery.entity_id, "15", {"device_class": "battery", "unit_of_measurement": "%"})
     hass.states.async_set(temp.entity_id, "20", {"device_class": "temperature"})
     return device, battery, temp
+
+
+@pytest.mark.asyncio
+async def test_replacement_dates_are_not_heartbeats(manager):
+    device, _, temp = add_device(manager)
+    manager.hass.states.async_set(temp.entity_id, "2030-11-06", {"device_class": "date"})
+    manager.custom_timeouts[temp.entity_id] = 1
+    manager.learned_data["entities"][temp.entity_id] = {"last_report_ts": NOW-86400}
+    manager._rebuild_device_map()
+    rows = manager._evidence(device.id)
+    assert not next(r for r in rows if r["entity_id"] == temp.entity_id)["physical"]
+    assert assess(rows, NOW, NOW-1000, 1, True)["candidate"] is None
 
 
 @pytest.mark.asyncio

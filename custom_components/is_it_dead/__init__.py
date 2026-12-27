@@ -102,11 +102,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             hass.data["is_it_dead_static_registered"] = True
         # A distinct path bypasses module/proxy caches which may ignore query strings.
-        if not hass.data.get("is_it_dead_static_1_4_1", False):
+        if not hass.data.get("is_it_dead_static_1_4_2", False):
             await hass.http.async_register_static_paths(
-                [StaticPathConfig("/is_it_dead_ui_1_4_1", frontend_path, False)]
+                [StaticPathConfig("/is_it_dead_ui_1_4_2", frontend_path, False)]
             )
-            hass.data["is_it_dead_static_1_4_1"] = True
+            hass.data["is_it_dead_static_1_4_2"] = True
         _LOGGER.debug("Registered static path via async_register_static_paths")
     except (ImportError, AttributeError):
         # Fallback for older HA versions
@@ -122,10 +122,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await async_register_panel(
             hass,
             frontend_url_path="is_it_dead",
-            webcomponent_name="is-it-dead-panel-v1-4-1",
+            webcomponent_name="is-it-dead-panel-v1-4-2",
             sidebar_title="Is It Dead?",
             sidebar_icon="mdi:battery-alert",
-            module_url="/is_it_dead_ui_1_4_1/is_it_dead_panel.js",
+            module_url="/is_it_dead_ui_1_4_2/is_it_dead_panel.js",
             require_admin=False,
         )
         _LOGGER.info("Registered 'Is It Dead?' sidebar panel")
@@ -800,7 +800,7 @@ class IsItDeadManager:
             attrs = state.attributes if state else {}
             dc = attrs.get("device_class") or getattr(reg, "original_device_class", None)
             platform = getattr(reg, "platform", "")
-            diagnostic = dc in ("battery", "signal_strength", "timestamp") or any(
+            diagnostic = dc in ("battery", "signal_strength", "timestamp", "date") or any(
                 tag in eid for tag in ("battery", "linkquality", "rssi", "last_seen")
             )
             physical = platform != "battery_notes" and not diagnostic
@@ -823,6 +823,7 @@ class IsItDeadManager:
                 timeout = None
             rows.append({"entity_id": eid, "physical": physical, "valid": valid,
                          "state": state.state if state else None, "unavailable": unavailable,
+                         "connectivity": dc == "connectivity" and eid.startswith("binary_sensor."),
                          "last": last, "source": source, "timeout": timeout,
                          "last_reported": dt_util.utc_from_timestamp(last).isoformat() if last else None})
         # Devices exposing only a battery reading still deserve surveillance.

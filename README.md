@@ -1,11 +1,16 @@
 # Is It Dead? — device health monitoring
 
 Home Assistant / HACS integration for battery sensors and other physical devices.
-Version 1.4.0 separates **persistent unavailability**, **low battery**, **weak
+Version 1.4.2 separates **persistent unavailability**, **low battery**, **weak
 signal**, and **insufficient evidence**. It cannot prove that a device is physically
 broken or distinguish an empty battery from a failed radio/gateway.
 
 
+
+A device can report a lost connection while other sensors still send measurements.
+The panel flags those conflicting reports for review. A connection reported offline
+without fresh readings follows the usual confirmation period. Replacement dates,
+restored readings and missing values cannot establish a fresh heartbeat.
 
 ## Installation
 
@@ -127,7 +132,7 @@ Home Assistant and its automations are available again. Failed restorations stay
 in the journal and retry automatically; their entity IDs are shown on the test
 screen. No restoration can run while Home Assistant itself is shut down.
 
-The panel displays **1.3.2** and uses a versioned custom-element name to avoid
+The panel displays **1.4.2** and uses a versioned custom-element name to avoid
 reusing a previous panel already registered in the browser. Reload the Home
 Assistant app/page after updating. **Vérifier Zigbee** appears only on devices
 with a native ZHA/Zigbee2MQTT adapter; **Test guidé** is available on all cards.

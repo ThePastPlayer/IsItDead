@@ -52,18 +52,24 @@ def deadline(info, manual, minimum, maximum, multiplier, learning_days, now):
 def assess(rows, now, startup, minimum, confirmed=False):
     """Separate unavailable devices, stale heartbeat evidence, and unknown coverage."""
     eligible = [r for r in rows if r["physical"]]
+    links = [r for r in eligible if r.get("connectivity") and r["valid"]]
+    offline = bool(links) and all(r["state"] == "off" for r in links)
     active, silent = [], []
     for row in eligible:
         age = now - row["last"] if row["last"] is not None else None
         row["elapsed_seconds"] = age
         row["overdue"] = bool(row["timeout"] is not None and age is not None and age > row["timeout"])
-        if row["valid"] and age is not None and age <= (row["timeout"] or minimum * 3600):
+        if row.get("connectivity") and row["state"] == "off":
+            silent.append(row["entity_id"])
+        elif row["valid"] and age is not None and age <= (row["timeout"] or minimum * 3600):
             active.append(row["entity_id"])
         elif row["overdue"] or not row["valid"]:
             silent.append(row["entity_id"])
     candidate = None
     if eligible and all(r["unavailable"] for r in eligible):
         candidate = "unavailable"
+    elif offline and not active:
+        candidate = "connection_offline"
     elif not active and any(r["overdue"] for r in eligible):
         candidate = "heartbeat_overdue"
     if now - startup < 300:
@@ -72,6 +78,8 @@ def assess(rows, now, startup, minimum, confirmed=False):
     elif candidate:
         status = "dead" if confirmed else "suspected"
         reason = candidate
+    elif offline:
+        status, reason = "suspected", "conflicting_reports"
     elif active:
         status, reason = "alive", "recent_integration_report"
     else:

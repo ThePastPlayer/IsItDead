@@ -868,7 +868,7 @@ class IsItDeadPanel extends HTMLElement {
         <div class="panel-container">
           <header>
             <div>
-              <h1>Is It Dead? <small>1.4.1</small></h1>
+              <h1>Is It Dead? <small>1.4.2</small></h1>
               <button id="open-battery-book" class="filter-chip">Carnet des piles</button>
               <button id="open-guided-test" class="filter-chip">Tester les capteurs à réveiller / reprendre</button>
               <p>Device-level health monitoring with check-in anomaly detection</p>
@@ -1255,7 +1255,7 @@ class IsItDeadPanel extends HTMLElement {
 
         <div class="card-body">
           ${warningHTML}
-          <div class="detail-row">${this._escapeHtml(({recent_zigbee_report: "Paquet radio Zigbee reçu", zigbee_bridge_offline: "Passerelle Zigbee hors ligne : état des capteurs incertain", startup_grace: "Délai de grâce au démarrage", unavailable: "Entités physiques indisponibles de façon persistante", heartbeat_overdue: "Rapports attendus absents ; vérifier pile, réseau et intégration", recent_integration_report: "Rapport récent de l’intégration (ne prouve pas un paquet radio)", insufficient_heartbeat_evidence: "Pas assez de preuves pour conclure à une panne", not_monitored: "Appareil exclu ou retiré"})[attrs.health_reason] || "")}</div>
+          <div class="detail-row">${this._escapeHtml(({connection_offline: "Connection reported offline", conflicting_reports: "Connection offline with recent sensor readings", recent_zigbee_report: "Paquet radio Zigbee reçu", zigbee_bridge_offline: "Passerelle Zigbee hors ligne : état des capteurs incertain", startup_grace: "Délai de grâce au démarrage", unavailable: "Entités physiques indisponibles de façon persistante", heartbeat_overdue: "Rapports attendus absents ; vérifier pile, réseau et intégration", recent_integration_report: "Rapport récent de l’intégration (ne prouve pas un paquet radio)", insufficient_heartbeat_evidence: "Pas assez de preuves pour conclure à une panne", not_monitored: "Appareil exclu ou retiré"})[attrs.health_reason] || "")}</div>
           ${attrs.weak_signal_warning ? '<div class="warning-banner">Signal faible persistant : vérifier la couverture, sans conclure à une panne.</div>' : ''}
           ${(attrs.network_readings || []).map(r => `<div class="detail-row">${this._escapeHtml(r.kind)} : ${this._escapeHtml(String(r.value))} ${this._escapeHtml(r.unit || '')}${r.fresh ? '' : ' (mesure ancienne)'}</div>`).join('')}
 
@@ -1374,6 +1374,6 @@ class IsItDeadPanel extends HTMLElement {
 
 // Cached HA panel configurations may still request an earlier element name.
 // Use a distinct constructor per alias, and tolerate imports from multiple URLs.
-for (const name of ['is-it-dead-panel', 'is-it-dead-panel-v1-3-0', 'is-it-dead-panel-v1-3-1', 'is-it-dead-panel-v1-3-2', 'is-it-dead-panel-v1-3-3', 'is-it-dead-panel-v1-4-0', 'is-it-dead-panel-v1-4-1']) {
+for (const name of ['is-it-dead-panel', 'is-it-dead-panel-v1-3-0', 'is-it-dead-panel-v1-3-1', 'is-it-dead-panel-v1-3-2', 'is-it-dead-panel-v1-3-3', 'is-it-dead-panel-v1-4-0', 'is-it-dead-panel-v1-4-1', 'is-it-dead-panel-v1-4-2']) {
   if (!customElements.get(name)) customElements.define(name, class extends IsItDeadPanel {});
 }

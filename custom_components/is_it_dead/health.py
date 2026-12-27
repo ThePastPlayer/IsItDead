@@ -62,7 +62,7 @@ def assess(rows, now, startup, minimum, confirmed=False):
         elif row["overdue"] or not row["valid"]:
             silent.append(row["entity_id"])
     candidate = None
-    if eligible and all(not r["valid"] for r in eligible):
+    if eligible and all(r["unavailable"] for r in eligible):
         candidate = "unavailable"
     elif not active and any(r["overdue"] for r in eligible):
         candidate = "heartbeat_overdue"

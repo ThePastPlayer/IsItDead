@@ -10,9 +10,8 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import device_registry as dr, entity_registry as er, issue_registry as ir
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 
@@ -42,6 +41,23 @@ async def async_setup_entry(
         if sensors:
             _LOGGER.info("Adding %d new device health trackers", len(sensors))
             async_add_entities(sensors)
+
+    @callback
+    def device_removed(event):
+        if event.data["action"] != "remove":
+            return
+        device_id = event.data["device_id"]
+        if device_id not in added_devices:
+            return
+        added_devices.remove(device_id)
+        manager.remove_device(device_id)
+        registry = er.async_get(hass)
+        entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"is_it_dead_device_{device_id}")
+        if entity_id and registry.async_get(entity_id).config_entry_id == entry.entry_id:
+            registry.async_remove(entity_id)
+        alert_sensor.async_write_ha_state()
+
+    entry.async_on_unload(hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, device_removed))
 
     # Register the callback so new devices are discovered dynamically
     manager.async_add_new_devices_callback = async_add_new_devices
@@ -138,15 +154,7 @@ class IsItDeadDeviceSensor(BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         """Return True if the device is considered dead and not snoozed."""
-        # Check if any entity on this device is snoozed
-        snoozed = self.manager.learned_data.get("snoozed", {})
-        entity_ids = self.manager.get_entities_for_device(self.tracked_device_id)
-        all_snoozed = entity_ids and all(
-            snoozed.get(eid) and dt_util.parse_datetime(snoozed[eid])
-            and dt_util.utcnow() < dt_util.parse_datetime(snoozed[eid])
-            for eid in entity_ids
-        )
-        if all_snoozed:
+        if self.manager.is_snoozed(self.tracked_device_id):
             return False
 
         health = self._get_health()
@@ -181,17 +189,6 @@ class IsItDeadDeviceSensor(BinarySensorEntity):
             avg = ei.get("average_interval", 0.0)
             if avg > 0 and (best_avg_interval is None or avg < best_avg_interval):
                 best_avg_interval = avg
-
-        # Snooze check
-        snoozed = self.manager.learned_data.get("snoozed", {})
-        snooze_until = None
-        for eid in device_info.get("entities", []):
-            s = snoozed.get(eid)
-            if s:
-                parsed = dt_util.parse_datetime(s)
-                if parsed and dt_util.utcnow() < parsed:
-                    snooze_until = s
-                    break
 
         return {
             # Device identification
@@ -229,7 +226,7 @@ class IsItDeadDeviceSensor(BinarySensorEntity):
             "low_battery_warning": low_battery_warning,
             # Status flags
             "learning_active": health["health_status"] == "learning",
-            "snooze_until": snooze_until,
+            "snooze_until": self.manager.snoozed_until(self.tracked_device_id),
             "is_dead_raw": health["health_status"] == "dead",
         }
 
@@ -270,17 +267,8 @@ class IsItDeadAlert(BinarySensorEntity):
         except Exception as err:
             _LOGGER.debug("Error getting devices for is_on: %s", err)
             return False
-        snoozed = self.manager.learned_data.get("snoozed", {})
-
-        for device_id, device_info in devices.items():
-            # Check if entire device is snoozed
-            entity_ids = device_info.get("entities", [])
-            all_snoozed = entity_ids and all(
-                snoozed.get(eid) and dt_util.parse_datetime(snoozed[eid])
-                and dt_util.utcnow() < dt_util.parse_datetime(snoozed[eid])
-                for eid in entity_ids
-            )
-            if all_snoozed:
+        for device_id in devices:
+            if self.manager.is_snoozed(device_id):
                 continue
 
             health = self.manager.evaluate_device_health(device_id)
@@ -297,7 +285,6 @@ class IsItDeadAlert(BinarySensorEntity):
         except Exception as err:
             _LOGGER.debug("Error getting devices for attributes: %s", err)
             return {"error": str(err), "total_monitored": 0}
-        snoozed_data = self.manager.learned_data.get("snoozed", {})
 
         dead_devices = []
         alive_devices = []
@@ -311,15 +298,7 @@ class IsItDeadAlert(BinarySensorEntity):
 
         for device_id, device_info in devices.items():
             device_name = device_info.get("name", device_id)
-            entity_ids = device_info.get("entities", [])
-
-            # Check snooze
-            all_snoozed = entity_ids and all(
-                snoozed_data.get(eid) and dt_util.parse_datetime(snoozed_data[eid])
-                and dt_util.utcnow() < dt_util.parse_datetime(snoozed_data[eid])
-                for eid in entity_ids
-            )
-            if all_snoozed:
+            if self.manager.is_snoozed(device_id):
                 snoozed_devices.append(device_name)
                 continue
 

@@ -13,25 +13,26 @@ from is_it_dead.health import assess, deadline, number, timestamp
 from is_it_dead import IsItDeadManager
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er, device_registry as dr
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 NOW = datetime(2026, 9, 27, tzinfo=timezone.utc).timestamp()
 
 
 def row(**changes):
-    return dict(entity_id="sensor.temperature", physical=True, valid=True,
-                last=NOW - 60, timeout=3600, **changes) if not changes else {
-        **row(), **changes}
+    return {
+        "entity_id": "sensor.temperature", "physical": True, "valid": True,
+        "unavailable": False, "last": NOW - 60, "timeout": 3600, **changes,
+    }
 
 
 def test_unavailable_never_counts_as_recent_activity():
-    r = assess([row(valid=False, last=NOW)], NOW, NOW - 1000, 1, True)
+    r = assess([row(valid=False, unavailable=True, last=NOW)], NOW, NOW - 1000, 1, True)
     assert r["health_status"] == "dead"
     assert r["active_entities"] == []
 
 
 def test_startup_grace_and_confirmation():
-    rows = [row(valid=False)]
+    rows = [row(valid=False, unavailable=True)]
     assert assess(rows, NOW, NOW - 10, 1, True)["health_status"] == "learning"
     assert assess(rows, NOW, NOW - 1000, 1)["health_status"] == "suspected"
 
@@ -83,8 +84,8 @@ async def manager(tmp_path):
     entry = Mock(options={}, data={}, entry_id="test")
     manager = IsItDeadManager(hass, entry)
     manager.learned_data = {"entities": {}}
-    hass.config_entries = Mock()
-    hass.config_entries.async_get_entry.return_value = Mock(disabled_by=None, domain="test", entry_id="test", pref_disable_new_entities=False)
+    hass.config_entries = Mock(async_wait_initialized=AsyncMock())
+    hass.config_entries.async_get_entry.return_value = Mock(disabled_by=None, domain="test", entry_id="test", title="Test", pref_disable_new_entities=False)
     hass.data[dr.DATA_REGISTRY] = dr.DeviceRegistry(hass)
     await dr.async_get(hass).async_load()
     await er.async_get(hass).async_load()
@@ -134,6 +135,118 @@ async def test_unavailable_does_not_overwrite_last_good_report(manager):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value, attrs", [
+    (None, {}),
+    ("unknown", {}),
+    ("21", {"restored": True}),
+    ("unavailable", {"restored": True}),
+])
+async def test_missing_evidence_cannot_confirm_unavailability(manager, value, attrs):
+    device, _, temp = add_device(manager)
+    manager._startup -= 10000
+    states = manager.hass.states
+    if value is None:
+        states.async_remove(temp.entity_id)
+    else:
+        states.async_set(temp.entity_id, value, attrs)
+    manager._rebuild_device_map()
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["candidate"] is None
+    manager.zigbee.sources[device.id] = {
+        "available": True, "last_seen": datetime.now(timezone.utc).timestamp() - 10,
+    }
+    manager._pending[device.id] = ("unavailable", manager._startup)
+    manager._refresh_health()
+    health = manager.evaluate_device_health(device.id)
+    assert health["health_status"] == "learning"
+    assert health["active_entities"] == []
+    assert health["last_activity"] is not None
+    assert device.id not in manager._pending
+
+
+@pytest.mark.asyncio
+async def test_explicit_unavailability_requires_continuous_confirmation(manager):
+    device, _, temp = add_device(manager)
+    manager._startup -= 10000
+    manager._rebuild_device_map()
+    manager._refresh_tracking()
+    states = manager.hass.states
+    states.async_set(temp.entity_id, "unavailable")
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["candidate"] == "unavailable"
+    states.async_set(temp.entity_id, "22")
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["health_status"] == "alive"
+    assert device.id not in manager._pending
+    states.async_set(temp.entity_id, "unavailable")
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["health_status"] == "suspected"
+    manager._pending[device.id] = ("unavailable", manager._startup)
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["health_status"] == "dead"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, hours", [("manual", 0.5), ("learned", 3), ("default", 168)])
+async def test_shared_last_seen_uses_established_deadline(manager, mode, hours):
+    device, _, temp = add_device(manager)
+    other = er.async_get(manager.hass).async_get_or_create("sensor", "test", "humidity", device_id=device.id)
+    manager.hass.states.async_set(other.entity_id, "50")
+    manager._rebuild_device_map()
+    manager._startup -= 10000
+    now = datetime.now(timezone.utc).timestamp()
+    manager.zigbee.sources[device.id] = {"last_seen": now - 86400}
+    if mode == "manual":
+        manager.custom_timeouts[temp.entity_id] = hours
+    elif mode == "learned":
+        manager.learned_data["entities"][temp.entity_id] = {
+            "learning_started": now - 8 * 86400, "intervals": [3600] * 8,
+        }
+    manager._refresh_health()
+    health = manager.evaluate_device_health(device.id)
+    assert manager.get_timeout_for_device(device.id) == hours * 3600
+    if mode == "default":
+        assert health["health_status"] == "alive"
+        return
+    assert health["candidate"] == "heartbeat_overdue"
+    assert health["active_entities"] == []
+    manager._pending[device.id] = ("heartbeat_overdue", manager._startup)
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["health_status"] == "dead"
+    manager.zigbee.sources[device.id]["last_seen"] = now
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["reason"] == "recent_zigbee_report"
+
+
+@pytest.mark.asyncio
+async def test_independent_report_keeps_sibling_with_expired_timeout_online(manager):
+    device, _, temp = add_device(manager)
+    other = er.async_get(manager.hass).async_get_or_create("sensor", "test", "humidity", device_id=device.id)
+    manager._rebuild_device_map()
+    manager._refresh_tracking()
+    manager._startup -= 10000
+    manager.custom_timeouts[temp.entity_id] = 1
+    manager.learned_data["entities"][temp.entity_id] = {"last_report_ts": manager._startup}
+    manager.hass.states.async_set(other.entity_id, "50")
+    manager._refresh_health()
+    health = manager.evaluate_device_health(device.id)
+    assert health["health_status"] == "alive"
+    assert health["active_entities"] == [other.entity_id]
+    assert health["silent_entities"] == [temp.entity_id]
+
+
+@pytest.mark.asyncio
+async def test_battery_only_device_uses_device_class_for_coverage(manager):
+    device, battery, temp = add_device(manager)
+    manager.excluded_entities = [temp.entity_id]
+    manager._rebuild_device_map()
+    manager._startup -= 10000
+    manager.zigbee.sources[device.id] = {"last_seen": datetime.now(timezone.utc).timestamp() - 10}
+    manager._refresh_health()
+    assert manager.evaluate_device_health(device.id)["active_entities"] == [battery.entity_id]
+
+
+@pytest.mark.asyncio
 async def test_explicit_last_seen_beats_cached_state_write(manager):
     device, _, temp = add_device(manager)
     manager._rebuild_device_map(); manager._refresh_tracking()
@@ -157,6 +270,33 @@ async def test_restored_state_and_voltage_are_not_fresh_battery_evidence(manager
 
 
 @pytest.mark.asyncio
+async def test_restored_battery_is_display_only(manager):
+    device, battery, temp = add_device(manager)
+    manager._rebuild_device_map()
+    manager._refresh_tracking()
+    attrs = {"device_class": "battery", "unit_of_measurement": "%"}
+    manager.hass.states.async_set(battery.entity_id, "10", {**attrs, "restored": True})
+    manager.hass.states.async_set(temp.entity_id, "22")
+    assert manager.get_battery_info_for_device(device.id) == (battery.entity_id, 10)
+    assert not manager.battery_warning(device.id)
+    assert device.id not in manager.learned_data.get("battery_tracking", {})
+    manager.hass.states.async_set(battery.entity_id, "10", attrs)
+    assert manager.battery_warning(device.id)
+    assert manager.learned_data["battery_tracking"][device.id]["history"][-1]["val"] == 10
+
+
+@pytest.mark.asyncio
+async def test_restored_low_battery_flag_cannot_raise_alert(manager):
+    device, battery, _ = add_device(manager)
+    manager.hass.states.async_set(battery.entity_id, "unknown")
+    flag = er.async_get(manager.hass).async_get_or_create("binary_sensor", "test", "low", device_id=device.id)
+    manager.hass.states.async_set(flag.entity_id, "on", {"device_class": "battery", "restored": True})
+    assert not manager.battery_warning(device.id)
+    manager.hass.states.async_set(flag.entity_id, "on", {"device_class": "battery"})
+    assert manager.battery_warning(device.id)
+
+
+@pytest.mark.asyncio
 async def test_low_signal_requires_persistence_and_fresh_data(manager):
     device, _, _ = add_device(manager)
     ent = er.async_get(manager.hass).async_get_or_create("sensor", "test", "rssi", device_id=device.id)
@@ -168,6 +308,11 @@ async def test_low_signal_requires_persistence_and_fresh_data(manager):
     manager._signal_pending[device.id] = (datetime.now(timezone.utc).timestamp()-1000, first_report)
     assert not manager.network_warning(device.id)  # One old sample is not persistence.
     manager.hass.states.async_set(ent.entity_id, "-96", {"unit_of_measurement": "dBm"})
+    assert manager.network_warning(device.id)
+    manager.hass.states.async_set(ent.entity_id, "-97", {"unit_of_measurement": "dBm", "restored": True})
+    assert not manager.network_info(device.id)[0]["fresh"]
+    assert not manager.network_warning(device.id)
+    manager.hass.states.async_set(ent.entity_id, "-97", {"unit_of_measurement": "dBm"})
     assert manager.network_warning(device.id)
     manager.learned_data["entities"][ent.entity_id]["last_report_ts"] = "2020-01-01T00:00:00+00:00"
     assert not manager.network_info(device.id)[0]["weak"]
@@ -188,8 +333,58 @@ async def test_low_battery_aggregate_and_snooze(manager):
     assert aggregate.is_on and sensor.is_on
     assert aggregate.extra_state_attributes["alert_device_ids"] == [device.id]
     until = (datetime.now(timezone.utc)+timedelta(days=1)).isoformat()
-    manager.learned_data["snoozed"] = {eid: until for eid in manager.get_entities_for_device(device.id)}
+    first, second = manager.get_entities_for_device(device.id)
+    manager.learned_data["snoozed"] = {first: until}
+    assert sensor.extra_state_attributes["snooze_until"] is None
+    assert sensor.is_on and aggregate.is_on
+    manager.learned_data["snoozed"][second] = (datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()
+    assert sensor.extra_state_attributes["snooze_until"] == manager.learned_data["snoozed"][second]
     assert not aggregate.is_on and not sensor.is_on
+
+
+@pytest.mark.asyncio
+async def test_removal_clears_only_the_retired_monitor_and_alert(manager):
+    from homeassistant.helpers import area_registry as ar
+    from is_it_dead.binary_sensor import async_setup_entry
+
+    hass = manager.hass
+    await ar.async_get(hass).async_load()
+    retired, battery, temp = add_device(manager)
+    other, other_battery, _ = add_device(manager, "two")
+    hass.states.async_set(other_battery.entity_id, "95", {"device_class": "battery"})
+    manager._rebuild_device_map()
+    manager._refresh_health()
+    manager._refresh_tracking()
+    manager._pending[retired.id] = ("unavailable", NOW)
+    manager._signal_pending[retired.id] = (NOW, NOW)
+    hass.data["is_it_dead"] = {"test": manager}
+    entities = []
+    await async_setup_entry(hass, manager.config_entry, entities.extend)
+    alert = entities[0]
+    alert.async_write_ha_state = Mock()
+    assert alert.extra_state_attributes["alert_device_ids"] == [retired.id]
+    registry = er.async_get(hass)
+    monitors = {
+        device.id: registry.async_get_or_create(
+            "binary_sensor", "is_it_dead", f"is_it_dead_device_{device.id}",
+            config_entry=manager.config_entry,
+        ).entity_id
+        for device in [retired, other]
+    }
+
+    dr.async_get(hass).async_remove_device(retired.id)
+    await hass.async_block_till_done()
+    assert not alert.is_on
+    assert not alert.extra_state_attributes["alert_device_ids"]
+    assert registry.async_get(monitors[retired.id]) is None
+    assert registry.async_get(monitors[other.id]) is not None
+    assert set(manager.get_monitored_devices()) == {other.id}
+    assert not {battery.entity_id, temp.entity_id} & manager._tracked_ids
+    assert other_battery.entity_id in manager._tracked_ids
+    assert retired.id not in manager._pending
+    assert retired.id not in manager._signal_pending
+    assert retired.id not in manager._health_cache
+    alert.async_write_ha_state.assert_called()
 
 
 def test_supported_core_setup_apis():

@@ -102,11 +102,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             hass.data["is_it_dead_static_registered"] = True
         # A distinct path bypasses module/proxy caches which may ignore query strings.
-        if not hass.data.get("is_it_dead_static_1_4_0", False):
+        if not hass.data.get("is_it_dead_static_1_4_1", False):
             await hass.http.async_register_static_paths(
-                [StaticPathConfig("/is_it_dead_ui_1_4_0", frontend_path, False)]
+                [StaticPathConfig("/is_it_dead_ui_1_4_1", frontend_path, False)]
             )
-            hass.data["is_it_dead_static_1_4_0"] = True
+            hass.data["is_it_dead_static_1_4_1"] = True
         _LOGGER.debug("Registered static path via async_register_static_paths")
     except (ImportError, AttributeError):
         # Fallback for older HA versions
@@ -122,10 +122,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await async_register_panel(
             hass,
             frontend_url_path="is_it_dead",
-            webcomponent_name="is-it-dead-panel-v1-4-0",
+            webcomponent_name="is-it-dead-panel-v1-4-1",
             sidebar_title="Is It Dead?",
             sidebar_icon="mdi:battery-alert",
-            module_url="/is_it_dead_ui_1_4_0/is_it_dead_panel.js",
+            module_url="/is_it_dead_ui_1_4_1/is_it_dead_panel.js",
             require_admin=False,
         )
         _LOGGER.info("Registered 'Is It Dead?' sidebar panel")
@@ -522,7 +522,7 @@ class IsItDeadManager:
         # Populate initial battery history
         for device_id, entity_ids in self._device_entity_map.items():
             for entity_id in entity_ids:
-                bat_id, bat_lvl = self.get_battery_info_for_device(device_id)
+                bat_id, bat_lvl = self.get_battery_info_for_device(device_id, include_restored=False)
                 if bat_id and bat_lvl is not None:
                     self.update_battery_history(device_id, bat_id, bat_lvl)
                     break  # One battery check per device is enough
@@ -741,7 +741,7 @@ class IsItDeadManager:
 
     def get_timeout_for_device(self, device_id: str) -> float:
         rows = self._health_cache.get(device_id, {}).get("entity_details", [])
-        thresholds = [r["timeout"] for r in rows if r.get("timeout")]
+        thresholds = [r["timeout"] for r in rows if r["physical"] and r.get("timeout")]
         return max(thresholds) if thresholds else self.max_timeout * 3600
 
     def update_learned_data(self, entity_id: str, interval: float, count: int = 1) -> None:
@@ -753,6 +753,15 @@ class IsItDeadManager:
         info["intervals"] = samples[-50:]
         info["count"] = len(info["intervals"])
         info["average_interval"] = sum(info["intervals"]) / info["count"]
+
+    @callback
+    def remove_device(self, device_id: str) -> None:
+        for eid in self._device_entity_map.pop(device_id, []):
+            self._entity_to_device.pop(eid, None)
+        self._health_cache.pop(device_id, None)
+        self._pending.pop(device_id, None)
+        self._signal_pending.pop(device_id, None)
+        self._refresh_tracking()
 
     def _refresh_tracking(self):
         ids = set(self._entity_to_device)
@@ -775,6 +784,7 @@ class IsItDeadManager:
         now = dt_util.utcnow().timestamp()
         registry = er.async_get(self.hass)
         rows = []
+        battery_entities = set()
         native = self.zigbee.snapshot(device_id)
         seen_values = [native["last_seen"]] if native.get("last_seen") else []
         for ent in er.async_entries_for_device(registry, device_id):
@@ -794,11 +804,13 @@ class IsItDeadManager:
                 tag in eid for tag in ("battery", "linkquality", "rssi", "last_seen")
             )
             physical = platform != "battery_notes" and not diagnostic
-            valid = bool(state and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE) and not attrs.get("restored"))
+            if platform != "battery_notes" and (dc == "battery" or "battery" in eid):
+                battery_entities.add(eid)
+            current = state is not None and not attrs.get("restored")
+            unavailable = native.get("available") is False or (current and state.state == STATE_UNAVAILABLE)
+            valid = current and not unavailable and state.state != STATE_UNKNOWN
             info = self.learned_data.get("entities", {}).get(eid, {})
             last = timestamp(info.get("last_report_ts"), now)
-            if native.get("available") is False:
-                valid = False
             source = "integration_report"
             explicit = device_last_seen
             if explicit is not None:
@@ -806,20 +818,25 @@ class IsItDeadManager:
             manual = self.custom_timeouts.get(eid)
             timeout = deadline(info, manual, self.min_timeout, self.max_timeout,
                                self.multiplier, self.learning_period, now)
-            if explicit is not None and timeout is None:
-                timeout = self.max_timeout * 3600
             # Motion/contact/button changes are not a periodic physical heartbeat.
             if eid.startswith("binary_sensor.") and not manual and explicit is None:
                 timeout = None
             rows.append({"entity_id": eid, "physical": physical, "valid": valid,
-                         "state": state.state if state else STATE_UNAVAILABLE,
+                         "state": state.state if state else None, "unavailable": unavailable,
                          "last": last, "source": source, "timeout": timeout,
                          "last_reported": dt_util.utc_from_timestamp(last).isoformat() if last else None})
         # Devices exposing only a battery reading still deserve surveillance.
         if rows and not any(r["physical"] for r in rows):
             for row in rows:
-                if "battery" in row["entity_id"] and getattr(registry.async_get(row["entity_id"]), "platform", "") != "battery_notes":
-                    row["physical"] = True
+                row["physical"] = row["entity_id"] in battery_entities
+        if device_last_seen is not None:
+            # A shared last_seen is one heartbeat. Untrained siblings cannot extend its deadline.
+            physical_rows = [r for r in rows if r["physical"]]
+            learned = [r["timeout"] for r in physical_rows if r["timeout"] is not None]
+            fallback = max(learned, default=self.max_timeout * 3600)
+            for row in physical_rows:
+                if row["timeout"] is None:
+                    row["timeout"] = fallback
         return rows
 
     def _refresh_health(self):
@@ -830,7 +847,10 @@ class IsItDeadManager:
             native = self.zigbee.snapshot(did)
             if native.get("bridge_available") is False:
                 result.update(health_status="suspected", reason="zigbee_bridge_offline", candidate=None, confidence="high")
-            elif result["health_status"] == "alive" and native.get("last_seen"):
+            elif result["health_status"] == "alive" and any(
+                row["source"] == "zigbee_last_seen" and row["entity_id"] in result["active_entities"]
+                for row in rows
+            ):
                 result.update(reason="recent_zigbee_report", confidence="high")
             candidate = result["candidate"]
             previous = self._pending.get(did)
@@ -851,20 +871,27 @@ class IsItDeadManager:
             "silent_entities": [], "active_entities": [], "entity_details": [],
         })
 
-    def is_snoozed(self, device_id):
+    def snoozed_until(self, device_id):
         values = self.learned_data.get("snoozed", {})
-        ids = self.get_entities_for_device(device_id)
-        now = dt_util.utcnow().timestamp()
-        return bool(ids) and all((timestamp(values.get(eid), float("inf")) or 0) > now for eid in ids)
+        ids = self._device_entity_map.get(device_id, ())
+        end = min((timestamp(values.get(eid), float("inf")) or 0 for eid in ids), default=0)
+        if end > dt_util.utcnow().timestamp():
+            return dt_util.utc_from_timestamp(end).isoformat()
+        return None
+
+    def is_snoozed(self, device_id):
+        return self.snoozed_until(device_id) is not None
 
     def battery_warning(self, device_id):
-        _, level = self.get_battery_info_for_device(device_id)
+        _, level = self.get_battery_info_for_device(device_id, include_restored=False)
         if level is not None and level <= 20:
             return True
         registry = er.async_get(self.hass)
         for ent in er.async_entries_for_device(registry, device_id):
             state = self.hass.states.get(ent.entity_id)
-            if state and state.attributes.get("device_class") == "battery" and ent.domain == "binary_sensor" and state.state == "on":
+            if (ent.domain == "binary_sensor" and ent.disabled_by is None and state
+                    and not state.attributes.get("restored")
+                    and state.attributes.get("device_class") == "battery" and state.state == "on"):
                 return True
         return False
 
@@ -884,7 +911,8 @@ class IsItDeadManager:
             if not kind or (kind == "rssi" and not -130 <= value <= 0) or (kind == "lqi" and not 0 <= value <= 255):
                 continue
             last = timestamp(self.learned_data.get("entities", {}).get(ent.entity_id, {}).get("last_report_ts"), now)
-            fresh = last is not None and now - last <= min(86400, self.max_timeout * 3600)
+            fresh = (not state.attributes.get("restored") and last is not None
+                     and now - last <= min(86400, self.max_timeout * 3600))
             readings.append({"entity_id": ent.entity_id, "kind": kind, "value": value,
                              "unit": unit, "fresh": fresh, "reported_at": last, "weak": fresh and value <= (-85 if kind == "rssi" else 40)})
         return readings
@@ -899,26 +927,29 @@ class IsItDeadManager:
 
     # ── Battery helpers ─────────────────────────────────────────────────
 
-    def get_battery_info_for_device(self, device_id: str) -> tuple[str | None, float | None]:
+    def get_battery_info_for_device(self, device_id: str, *, include_restored: bool = True) -> tuple[str | None, float | None]:
         """Get battery entity ID and level for a device."""
         if device_id.startswith("__"):
             return None, None
 
         entity_reg = er.async_get(self.hass)
+        restored = (None, None)
         for entry in er.async_entries_for_device(entity_reg, device_id):
-            if entry.domain == "sensor":
-                sensor_state = self.hass.states.get(entry.entity_id)
-                if sensor_state:
-                    dc = sensor_state.attributes.get("device_class")
-                    unit = sensor_state.attributes.get("unit_of_measurement")
-                    if dc == "battery" or (unit == "%" and "battery" in entry.entity_id):
-                        try:
-                            value = number(sensor_state.state)
-                            if value is not None and 0 <= value <= 100 and unit == "%":
-                                return entry.entity_id, value
-                        except (ValueError, TypeError):
-                            pass
-        return None, None
+            if entry.domain != "sensor" or entry.disabled_by is not None:
+                continue
+            state = self.hass.states.get(entry.entity_id)
+            if not state or state.attributes.get("unit_of_measurement") != "%":
+                continue
+            if state.attributes.get("device_class") != "battery" and "battery" not in entry.entity_id:
+                continue
+            value = number(state.state)
+            if value is None or not 0 <= value <= 100:
+                continue
+            if not state.attributes.get("restored"):
+                return entry.entity_id, value
+            if include_restored:
+                restored = entry.entity_id, value
+        return restored
 
     def resolve_battery_type(self, device_id: str) -> str:
         """Prefer a confirmed local record, then Battery Notes and its catalogue."""
@@ -1015,7 +1046,7 @@ class IsItDeadManager:
 
         # Update device-level battery tracking
         if device_id and not device_id.startswith("__"):
-            bat_id, bat_lvl = self.get_battery_info_for_device(device_id)
+            bat_id, bat_lvl = self.get_battery_info_for_device(device_id, include_restored=False)
             if bat_id and bat_lvl is not None:
                 self.update_battery_history(device_id, bat_id, bat_lvl)
 
@@ -1040,7 +1071,7 @@ class IsItDeadManager:
         # Update battery for all devices
         for device_id in self._device_entity_map:
             if not device_id.startswith("__"):
-                bat_id, bat_lvl = self.get_battery_info_for_device(device_id)
+                bat_id, bat_lvl = self.get_battery_info_for_device(device_id, include_restored=False)
                 if bat_id and bat_lvl is not None:
                     self.update_battery_history(device_id, bat_id, bat_lvl)
 

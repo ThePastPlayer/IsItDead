@@ -232,6 +232,11 @@ class IsItDeadPanel extends HTMLElement {
     this._patchChildren(host, template.content);
   }
 
+  _healthStatus(device) {
+    const status = String(device.attributes.health_status || "").toLowerCase();
+    return ["dead", "suspected", "alive"].includes(status) ? status : "learning";
+  }
+
   render() {
     if (!this._hass) return;
 
@@ -244,10 +249,8 @@ class IsItDeadPanel extends HTMLElement {
     // Sort: Dead first, Suspected second, then alphabetical by device_name
     const statusOrder = { dead: 0, suspected: 1, learning: 2, alive: 3 };
     devices.sort((a, b) => {
-      const aStatus = (a.attributes.health_status || "alive").toLowerCase();
-      const bStatus = (b.attributes.health_status || "alive").toLowerCase();
-      const aOrder = statusOrder[aStatus] !== undefined ? statusOrder[aStatus] : 3;
-      const bOrder = statusOrder[bStatus] !== undefined ? statusOrder[bStatus] : 3;
+      const aOrder = statusOrder[this._healthStatus(a)];
+      const bOrder = statusOrder[this._healthStatus(b)];
       const aWarning = a.attributes.low_battery_warning || a.attributes.weak_signal_warning;
       const bWarning = b.attributes.low_battery_warning || b.attributes.weak_signal_warning;
       if (!!aWarning !== !!bWarning) return aWarning ? -1 : 1;
@@ -261,10 +264,8 @@ class IsItDeadPanel extends HTMLElement {
 
     // Compute stats
     const totalCount = devices.length;
-    const deadCount = devices.filter(d => (d.attributes.health_status || "").toLowerCase() === "dead").length;
-    const suspectedCount = devices.filter(d => (d.attributes.health_status || "").toLowerCase() === "suspected").length;
-    const learningCount = devices.filter(d => (d.attributes.health_status || "").toLowerCase() === "learning").length;
-    const healthyCount = devices.filter(d => (d.attributes.health_status || "").toLowerCase() === "alive").length;
+    const counts = { dead: 0, suspected: 0, learning: 0, alive: 0 };
+    for (const device of devices) counts[this._healthStatus(device)]++;
 
     // Only render structure once to prevent input search losing focus
     if (!this.shadowRoot.querySelector(".panel-container")) {
@@ -775,6 +776,7 @@ class IsItDeadPanel extends HTMLElement {
           }
           .entity-status-icon.active { color: #10b981; }
           .entity-status-icon.silent { color: #f97316; }
+          .entity-status-icon.unknown { color: var(--secondary-text-color, #8696a0); }
           .entity-time-col {
             flex-shrink: 0;
             color: var(--secondary-text-color, #8696a0);
@@ -866,7 +868,7 @@ class IsItDeadPanel extends HTMLElement {
         <div class="panel-container">
           <header>
             <div>
-              <h1>Is It Dead? <small>1.4.0</small></h1>
+              <h1>Is It Dead? <small>1.4.1</small></h1>
               <button id="open-battery-book" class="filter-chip">Carnet des piles</button>
               <button id="open-guided-test" class="filter-chip">Tester les capteurs à réveiller / reprendre</button>
               <p>Device-level health monitoring with check-in anomaly detection</p>
@@ -1027,10 +1029,10 @@ class IsItDeadPanel extends HTMLElement {
 
     // Update stat values
     this.shadowRoot.querySelector("#stat-total").textContent = totalCount;
-    this.shadowRoot.querySelector("#stat-dead").textContent = deadCount;
-    this.shadowRoot.querySelector("#stat-suspected").textContent = suspectedCount;
-    this.shadowRoot.querySelector("#stat-healthy").textContent = healthyCount;
-    this.shadowRoot.querySelector("#stat-learning").textContent = learningCount;
+    this.shadowRoot.querySelector("#stat-dead").textContent = counts.dead;
+    this.shadowRoot.querySelector("#stat-suspected").textContent = counts.suspected;
+    this.shadowRoot.querySelector("#stat-healthy").textContent = counts.alive;
+    this.shadowRoot.querySelector("#stat-learning").textContent = counts.learning;
 
     // Refresh content
     this._updateContent();
@@ -1044,7 +1046,7 @@ class IsItDeadPanel extends HTMLElement {
 
     // Apply filter
     const filtered = devices.filter(device => {
-      const status = (device.attributes.health_status || "alive").toLowerCase();
+      const status = this._healthStatus(device);
 
       const attention = status === "dead" || status === "suspected" || device.attributes.low_battery_warning || device.attributes.weak_signal_warning;
       if (this._filter === "attention" ? !attention : this._filter !== "all" && status !== this._filter) return false;
@@ -1135,7 +1137,7 @@ class IsItDeadPanel extends HTMLElement {
 
   _renderDeviceCard(device) {
     const attrs = device.attributes;
-    const status = (attrs.health_status || "alive").toLowerCase();
+    const status = this._healthStatus(device);
     const deviceName = attrs.device_name || device.entity_id;
     const manufacturer = attrs.manufacturer || "";
     const model = attrs.model || "";
@@ -1151,8 +1153,8 @@ class IsItDeadPanel extends HTMLElement {
     const snoozeUntil = attrs.snooze_until;
     const isSnoozed = !!snoozeUntil;
     const trackedDeviceId = attrs.tracked_device_id || "";
-    const silentEntities = attrs.silent_entities || [];
-    const activeEntities = attrs.active_entities || [];
+    const silentEntities = new Set(attrs.silent_entities || []);
+    const activeEntities = new Set(attrs.active_entities || []);
     const entityDetails = attrs.entity_details || [];
     const isExpanded = this._expandedDevices.has(device.entity_id);
 
@@ -1219,44 +1221,25 @@ class IsItDeadPanel extends HTMLElement {
     }
 
     // Entity details (expandable)
-    const silentSet = new Set(silentEntities);
-    let entityRowsHTML = "";
-    if (entityDetails.length > 0) {
-      entityRowsHTML = entityDetails.map(ed => {
-        const isSilent = silentSet.has(ed.entity_id);
-        const statusIcon = isSilent
-          ? `<span class="entity-status-icon silent" title="Silent — no recent reports">⚠️</span>`
-          : `<span class="entity-status-icon active" title="Active">✅</span>`;
-        const lastReported = ed.last_reported ? this._formatRelativeTime(ed.last_reported) : "Never";
-        return `
-          <div class="entity-row">
-            <div class="entity-id-col">
-              ${statusIcon}
-              <span class="entity-id-text" title="${this._escapeHtml(ed.entity_id)}">${this._escapeHtml(ed.entity_id)}</span>
-            </div>
-            <span class="entity-time-col">${lastReported}</span>
+    const rows = entityDetails.length ? entityDetails : (attrs.entities || []).map(entity_id => ({entity_id}));
+    const entityRowsHTML = rows.map(ed => {
+      let statusIcon = '<span class="entity-status-icon unknown" title="Activity unknown">?</span>';
+      if (silentEntities.has(ed.entity_id)) {
+        statusIcon = '<span class="entity-status-icon silent" title="Silent — no recent reports">⚠️</span>';
+      } else if (activeEntities.has(ed.entity_id)) {
+        statusIcon = '<span class="entity-status-icon active" title="Active">✅</span>';
+      }
+      const lastReported = ed.last_reported ? this._formatRelativeTime(ed.last_reported) : "—";
+      return `
+        <div class="entity-row">
+          <div class="entity-id-col">
+            ${statusIcon}
+            <span class="entity-id-text" title="${this._escapeHtml(ed.entity_id)}">${this._escapeHtml(ed.entity_id)}</span>
           </div>
-        `;
-      }).join("");
-    } else {
-      // Fallback: show entity list from entities attribute
-      const allEntities = attrs.entities || [];
-      entityRowsHTML = allEntities.map(eid => {
-        const isSilent = silentSet.has(eid);
-        const statusIcon = isSilent
-          ? `<span class="entity-status-icon silent" title="Silent — no recent reports">⚠️</span>`
-          : `<span class="entity-status-icon active" title="Active">✅</span>`;
-        return `
-          <div class="entity-row">
-            <div class="entity-id-col">
-              ${statusIcon}
-              <span class="entity-id-text" title="${this._escapeHtml(eid)}">${this._escapeHtml(eid)}</span>
-            </div>
-            <span class="entity-time-col">—</span>
-          </div>
-        `;
-      }).join("");
-    }
+          <span class="entity-time-col">${lastReported}</span>
+        </div>
+      `;
+    }).join("");
 
     const expandLabel = isExpanded ? "Hide entities" : `Show ${entityCount} entities`;
 
@@ -1297,7 +1280,7 @@ class IsItDeadPanel extends HTMLElement {
             </span>` : ""}
           </div>
 
-          ${attrs.zigbee_evidence?.backend ? `<div class="detail-row">Source : ${this._escapeHtml(attrs.zigbee_evidence.backend)} · Diagnostic : ${this._escapeHtml(attrs.zigbee_evidence.last_probe?.status || "non demandé")}</div>` : ""}
+          ${attrs.zigbee_evidence?.backend ? this._renderZigbeeProbe(attrs.zigbee_evidence) : ""}
           ${!attrs.zigbee_evidence?.backend ? `<div class="detail-row">Pas de diagnostic Zigbee pour cette source. Utiliser le test guidé.</div>` : ""}
           ${snoozeHTML}
         </div>
@@ -1352,6 +1335,18 @@ class IsItDeadPanel extends HTMLElement {
     `;
   }
 
+  _renderZigbeeProbe({backend, last_probe: probe}) {
+    let result = "No check recorded";
+    if (probe?.status) {
+      const checkedAt = new Date(probe.checked_at * 1000);
+      const time = probe.checked_at > 0 && Number.isFinite(checkedAt.getTime())
+        ? checkedAt.toLocaleString() : "Time unknown";
+      result = `Last check · ${this._escapeHtml(probe.status.replace(/_/g, " "))} · ${time}`;
+    }
+    return `<div class="detail-row">${this._escapeHtml(backend)} · ${result}</div>
+            <small class="detail-label">Zigbee checks have a five-minute cooldown.</small>`;
+  }
+
   _escapeHtml(str) {
     if (!str) return "";
     return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1379,6 +1374,6 @@ class IsItDeadPanel extends HTMLElement {
 
 // Cached HA panel configurations may still request an earlier element name.
 // Use a distinct constructor per alias, and tolerate imports from multiple URLs.
-for (const name of ['is-it-dead-panel', 'is-it-dead-panel-v1-3-0', 'is-it-dead-panel-v1-3-1', 'is-it-dead-panel-v1-3-2', 'is-it-dead-panel-v1-3-3', 'is-it-dead-panel-v1-4-0']) {
+for (const name of ['is-it-dead-panel', 'is-it-dead-panel-v1-3-0', 'is-it-dead-panel-v1-3-1', 'is-it-dead-panel-v1-3-2', 'is-it-dead-panel-v1-3-3', 'is-it-dead-panel-v1-4-0', 'is-it-dead-panel-v1-4-1']) {
   if (!customElements.get(name)) customElements.define(name, class extends IsItDeadPanel {});
 }

@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const {parseHTML} = require('linkedom');
 const {window} = parseHTML('<html><body></body></html>');
 vm.runInNewContext(fs.readFileSync('custom_components/is_it_dead/frontend/is_it_dead_panel.js','utf8'), {HTMLElement:window.HTMLElement, customElements:window.customElements, document:window.document, console, setTimeout, clearTimeout, setInterval, clearInterval});
-const make = () => new (window.customElements.get('is-it-dead-panel-v1-3-1'))();
+const make = () => new (window.customElements.get('is-it-dead-panel-v1-4-1'))();
 const state = (id, status='alive') => ({entity_id:'binary_sensor.'+id, state:'off', attributes:{device_name:id, tracked_device_id:id, health_status:status, entity_count:1, entities:['sensor.'+id], entity_details:[{entity_id:'sensor.'+id,state:'20'}]}});
 test('expanded entities preserve DOM identity across reports and sorting', () => {
  const p=make(); p.hass={states:{"binary_sensor.a":state('a'),"binary_sensor.b":state('b')}};
@@ -23,6 +23,34 @@ test('expanded entities preserve DOM identity across reports and sorting', () =>
 });
 
 const click = el => el.dispatchEvent(new window.Event('click', {bubbles:true}));
+test('missing health counts, sorts and filters as insufficient evidence', () => {
+ const p=make(), b=state('b');
+ delete b.attributes.health_status;
+ b.state='on';
+ p.hass={states:{'binary_sensor.a':state('a'),'binary_sensor.b':b}};
+ const root=p.shadowRoot;
+ assert.equal(root.querySelector('#stat-learning').textContent,'1');
+ assert.equal(root.querySelector('#stat-healthy').textContent,'1');
+ assert.ok(root.querySelector('.device-card .health-badge').classList.contains('learning'));
+ click(root.querySelector('[data-filter="alive"]'));
+ assert.equal(root.querySelector('[data-render-key="binary_sensor.b"]'),null);
+ click(root.querySelector('[data-filter="learning"]'));
+ assert.ok(root.querySelector('[data-render-key="binary_sensor.b"]'));
+});
+
+test('only explicit entity evidence marks rows active or silent, including legacy lists', () => {
+ const p=make(), a=state('a');
+ const entities=['sensor.active','sensor.silent','sensor.unclassified'];
+ Object.assign(a.attributes,{entities,entity_count:3,active_entities:[entities[0]],silent_entities:[entities[1]]});
+ for(const details of [entities.map(entity_id=>({entity_id,last_reported:null})),undefined]) {
+  a.attributes.entity_details=details;
+  p.hass={states:{'binary_sensor.a':a}};
+  const icons=p.shadowRoot.querySelectorAll('.entity-status-icon');
+  assert.deepEqual(Array.from(icons,icon=>icon.title),['Active','Silent — no recent reports','Activity unknown']);
+  assert.equal(icons[2].textContent,'?');
+ }
+});
+
 test('real expand clicks stay open through repeated hass updates and close once', () => {
  const p=make(); const data={states:{'binary_sensor.a':state('a')}};p.hass=data;
  click(p.shadowRoot.querySelector('.expand-toggle span'));
@@ -57,13 +85,35 @@ test('Zigbee probe button and generic test button reflect backend capability',()
  assert.equal(p.shadowRoot.querySelectorAll('[data-action="manual-test"]').length,2);
 });
 
+test('Zigbee checks show the previous result, timestamp and cooldown without claiming a new reply', async () => {
+ const p=make(), a=state('a');
+ const evidence=a.attributes.zigbee_evidence={backend:'zha'};
+ const calls=[];
+ p.hass={states:{'binary_sensor.a':a},callService:async (...args)=>{calls.push(args);}};
+ const card=p.shadowRoot.querySelector('.device-card');
+ assert.match(card.textContent,/No check recorded/);
+ for(const checked_at of [undefined,Date.now()/1000-600,Date.now()/1000-10]) {
+  evidence.last_probe={status:'radio_reply',checked_at};
+  p.render();
+  const time=checked_at ? new Date(checked_at*1000).toLocaleString() : 'Time unknown';
+  assert.ok(card.textContent.includes('Last check · radio reply · '+time));
+  assert.match(card.textContent,/five-minute cooldown/);
+ }
+ const previous=card.textContent;
+ click(card.querySelector('[data-action="check"]'));
+ await Promise.resolve();
+ assert.equal(calls[0][1],'check_device');
+ p.render();
+ assert.equal(card.textContent,previous);
+});
+
 test('HA cached panel names all mount and receive properties before attachment', () => {
- for(const name of ['is-it-dead-panel','is-it-dead-panel-v1-3-0','is-it-dead-panel-v1-3-1','is-it-dead-panel-v1-3-2','is-it-dead-panel-v1-3-3','is-it-dead-panel-v1-4-0']) {
+ for(const name of ['is-it-dead-panel','is-it-dead-panel-v1-3-0','is-it-dead-panel-v1-3-1','is-it-dead-panel-v1-3-2','is-it-dead-panel-v1-3-3','is-it-dead-panel-v1-4-0','is-it-dead-panel-v1-4-1']) {
   const p=window.document.createElement(name);
   // Match Home Assistant: create by config.name, set props, then append.
   Object.assign(p,{panel:{config:{_panel_custom:{name}}},hass:{states:{'binary_sensor.a':state('a')}},narrow:false,route:{path:''}});
   window.document.body.appendChild(p);
-  assert.match(p.shadowRoot.querySelector('h1').textContent,/1\.4\.0/);
+  assert.match(p.shadowRoot.querySelector('h1').textContent,/1\.4\.1/);
   assert.equal(p.shadowRoot.querySelectorAll('.device-card').length,1);
   p.remove();
  }
